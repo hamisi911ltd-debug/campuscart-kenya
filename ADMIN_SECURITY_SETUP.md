@@ -22,7 +22,7 @@ Until `ADMIN_PASSWORD` is set, admin sign-in is switched off (it fails closed).
 - Team passwords: salted PBKDF2 (old accounts are upgraded on their next sign-in); session tokens stored hashed.
 - Every admin endpoint now checks a real session. The old `admin_session=true` cookie and the
   `Authorization` / `X-Admin-Session` headers no longer work.
-- Payment webhook: never trusted. Payments/top-ups are confirmed with PayHero's API and the amount is checked.
+- Payment webhook: never trusted. Payments/top-ups are confirmed with Paystack's API (after checking its webhook signature) and the amount is checked.
 - SQL console is read-only and hides password/token columns. Debug, test, lucky-code and open-upload endpoints were removed.
 - Security headers added (HSTS, nosniff, frame, referrer, permissions policies).
 

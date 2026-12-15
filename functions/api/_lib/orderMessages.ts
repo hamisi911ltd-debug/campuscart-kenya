@@ -1,4 +1,4 @@
-// WhatsApp messages for an order. They are sent only AFTER PayHero has confirmed the payment
+// WhatsApp messages for an order. They are sent only AFTER Paystack has confirmed the payment
 // (see settleOrderPayment) - placing an order, or an unpaid prompt, never messages anyone.
 import { kilimallListingUrl, listingIdFromImages } from "./productSources";
 import { shortProductTitle } from "./productTitle";
@@ -8,7 +8,8 @@ interface Env {
 }
 
 const SITE_URL = "https://campusmart.co.ke";
-const money = (n: number) => `KES ${Math.round(Number(n) || 0).toLocaleString("en-KE")}`;
+const money = (n: number, currency = "KES") =>
+  currency === "USD" ? `$${(Number(n) || 0).toFixed(2)}` : `KES ${Math.round(Number(n) || 0).toLocaleString("en-KE")}`;
 export const orderNumberFor = (orderId: string) => "CM" + orderId.slice(-8);
 
 interface OrderForMessage {
@@ -16,10 +17,11 @@ interface OrderForMessage {
   total_amount: number;
   delivery_fee: number | null;
   buyer_phone?: string | null;
+  currency?: string | null;
 }
 
 /** The full order, written for the shop owner: who paid, what to buy, where to buy it, where to deliver. */
-export async function buildAdminOrderMessage(env: Env, order: OrderForMessage, mpesaReceipt?: string): Promise<string> {
+export async function buildAdminOrderMessage(env: Env, order: OrderForMessage, paystackReceipt?: string): Promise<string> {
   const row = await env.DB.prepare(
     "SELECT notes, delivery_address, buyer_phone, created_at, buyer_id FROM orders WHERE id = ?"
   ).bind(order.id).first<{ notes: string | null; delivery_address: string | null; buyer_phone: string | null; created_at: string | null; buyer_id: string | null }>();
@@ -37,6 +39,7 @@ export async function buildAdminOrderMessage(env: Env, order: OrderForMessage, m
      FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id WHERE oi.order_id = ?`
   ).bind(order.id).all<{ product_id: string; product_title: string | null; quantity: number; price_at_purchase: number; images: string | null; category: string | null }>();
 
+  const currency = (order.currency || "KES").toUpperCase();
   const lines: string[] = [];
   let subtotal = 0;
   let index = 0;
@@ -58,12 +61,12 @@ export async function buildAdminOrderMessage(env: Env, order: OrderForMessage, m
 
     const block = [
       `${index}. *${shortProductTitle(item.product_title || "Item")}*`,
-      `   Qty: ${qty} x ${money(price)} = ${money(qty * price)}`,
+      `   Qty: ${qty} x ${money(price, currency)} = ${money(qty * price, currency)}`,
       `   Page: ${SITE_URL}/product/${item.product_id}`,
     ];
     if (sourceUrl) {
       block.push(`   🔗 Buy from: ${sourceUrl}`);
-      if (cost) block.push(`   Cost: ${money(cost)} each · Profit: ${money((price - cost) * qty)}`);
+      if (cost) block.push(`   Cost: ${money(cost, currency)} each · Profit: ${money((price - cost) * qty, currency)}`);
     }
     lines.push(block.join("\n"));
   }
@@ -85,11 +88,11 @@ export async function buildAdminOrderMessage(env: Env, order: OrderForMessage, m
     "",
     lines.join("\n\n"),
     "",
-    "💰 *Payment (confirmed by PayHero):*",
-    `Subtotal: ${money(subtotal)}`,
-    `Delivery: ${money(delivery)}`,
-    `*Total paid: ${money(total)}*`,
-    ...(mpesaReceipt ? [`M-Pesa receipt: ${mpesaReceipt}`] : []),
+    "💰 *Payment (confirmed by Paystack):*",
+    `Subtotal: ${money(subtotal, currency)}`,
+    `Delivery: ${money(delivery, currency)}`,
+    `*Total paid: ${money(total, currency)}*`,
+    ...(paystackReceipt ? [`Paystack ref: ${paystackReceipt}`] : []),
     "",
     `Order ID: ${order.id}`,
     `Placed: ${when.toLocaleString("en-KE", { timeZone: "Africa/Nairobi" })}`,

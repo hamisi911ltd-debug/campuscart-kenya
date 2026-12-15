@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Search, Filter, Package, Truck, CheckCircle, Clock, Edit, ShieldCheck, RefreshCw } from "lucide-react";
 import AdminLayout from "@/components/admin/AdminLayout";
-import { adminGet, adminPost, adminPut } from "@/utils/adminApi";
+import { adminGet, adminPut } from "@/utils/adminApi";
 import { toast } from "sonner";
 
 interface Order {
@@ -130,29 +130,10 @@ const AdminOrders = () => {
 
   const [actionLoading, setActionLoading] = useState<string | null>(null);
 
-  const handleConfirmAndRequestPayment = async (orderId: string) => {
-    setActionLoading(orderId);
-    try {
-      const response = await adminPost('/api/admin/orders/confirm', { order_id: orderId });
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to request payment');
-      }
-
-      toast.success('M-Pesa payment prompt sent to the customer');
-      fetchOrders();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to request payment');
-    } finally {
-      setActionLoading(null);
-    }
-  };
-
   const handleRecheckPayment = async (orderId: string) => {
     setActionLoading(orderId);
     try {
-      const response = await adminGet(`/api/payhero/status?order_id=${orderId}`);
+      const response = await adminGet(`/api/paystack/status?order_id=${orderId}`);
       const data = await response.json();
 
       if (!response.ok) {
@@ -160,10 +141,10 @@ const AdminOrders = () => {
       }
 
       if (data.order_updated) {
-        toast.success(`Payment ${data.payhero_status === 'success' ? 'confirmed' : 'marked failed'}`);
+        toast.success(`Payment ${data.paystack_status === 'paid' ? 'confirmed' : 'marked failed'}`);
         fetchOrders();
       } else {
-        toast.info(`PayHero status: ${data.payhero_status}`);
+        toast.info(`Paystack status: ${data.paystack_status}`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to check payment status');

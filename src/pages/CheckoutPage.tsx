@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { PageShell } from "@/components/PageShell";
 import { useShop } from "@/store/shop";
-import { CheckCircle2, MapPin, Loader2, Wallet, Smartphone, Download, AlertTriangle } from "lucide-react";
+import { CheckCircle2, MapPin, Loader2, Wallet, CreditCard, Download, AlertTriangle, Globe } from "lucide-react";
 import { OrderPayment } from "@/components/OrderPayment";
 import { downloadReceipt, type ReceiptData } from "@/lib/receipt";
 import { DELIVERY_AREAS, DELIVERY_COUNTIES, DELIVERY_FEE, DELIVERY_NOTICE, isValidKenyanPhone } from "@/data/deliveryAreas";
@@ -58,10 +58,13 @@ const CheckoutPage = () => {
   const [deliveryNote, setDeliveryNote] = useState("");
   const [done, setDone] = useState(false);
   const [paidWithWallet, setPaidWithWallet] = useState(false);
-  const [payMethod, setPayMethod] = useState<"wallet" | "mpesa">("mpesa");
+  const [payMethod, setPayMethod] = useState<"wallet" | "paystack">("paystack");
+  // Local buyers pay in KES (card or M-Pesa, Paystack picks what to show); international buyers pay in USD.
+  const [currency, setCurrency] = useState<"KES" | "USD">("KES");
   const [submitting, setSubmitting] = useState(false);
   const [orderNumber, setOrderNumber] = useState("");
   const [orderId, setOrderId] = useState("");
+  const [orderTotalCharged, setOrderTotalCharged] = useState(0);
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
   // Live check of every cart item against the original listing, so the customer knows before paying.
   const [stockCheck, setStockCheck] = useState<{ state: "checking" | "done"; soldOut: Array<{ id: string; title: string }> }>({ state: "checking", soldOut: [] });
@@ -119,12 +122,15 @@ const CheckoutPage = () => {
           <p className="mt-2 text-sm text-muted-foreground">
             {paidWithWallet
               ? "Paid from your wallet balance. We're preparing your order now."
-              : "Enter your M-Pesa PIN on the prompt we sent to your phone. Your order is confirmed once the payment goes through."}
+              : "Complete your payment below. Your order is confirmed as soon as it goes through."}
           </p>
           {!paidWithWallet && orderId && (
             <div className="mt-4">
               <OrderPayment
                 orderId={orderId}
+                amount={orderTotalCharged}
+                currency={currency}
+                email={user?.email}
                 autoStart
                 onPaid={() => setReceipt((r) => {
                   if (!r) return r;
@@ -151,7 +157,7 @@ const CheckoutPage = () => {
           {receipt?.paid && (
             <a
               href={`https://wa.me/${ADMIN_WHATSAPP}?text=${encodeURIComponent(
-                `Hello CampusMart, I have paid for order #${receipt.orderNumber} (KES ${(receipt.items.reduce((t, i) => t + i.price * i.qty, 0) + receipt.deliveryFee).toLocaleString("en-KE")}). Please confirm my order.`
+                `Hello CampusMart, I have paid for order #${receipt.orderNumber} (${currency === "USD" ? "$" + orderTotalCharged.toFixed(2) : "KES " + orderTotalCharged.toLocaleString("en-KE")}). Please confirm my order.`
               )}`}
               target="_blank"
               rel="noopener noreferrer"
@@ -196,7 +202,7 @@ const CheckoutPage = () => {
     }
 
     if (!isValidKenyanPhone(phone)) {
-      toast.error("Enter a valid phone number, e.g. 0712 345 678 - it's the number we'll send the M-Pesa request to");
+      toast.error("Enter a valid phone number, e.g. 0712 345 678 - it's the number we'll use to reach you about delivery");
       return;
     }
     if (altPhone.trim() && !isValidKenyanPhone(altPhone)) {
@@ -214,7 +220,7 @@ const CheckoutPage = () => {
     }
 
     if (payMethod === "wallet" && !walletCovers) {
-      toast.error("Wallet balance is too low. Top up or choose M-Pesa.");
+      toast.error("Wallet balance is too low. Top up or pay by card/mobile money instead.");
       return;
     }
 
@@ -235,6 +241,7 @@ const CheckoutPage = () => {
       total_amount: orderTotal,
       order_number: newOrderNumber,
       payment_method: payMethod,
+      currency,
       delivery_address: address,
       recipient_name: recipientName.trim(),
       alt_phone: altPhone.trim() || undefined,
@@ -260,6 +267,7 @@ const CheckoutPage = () => {
 
       const result = await response.json();
       if (result.order_number) setOrderNumber(result.order_number);
+      setOrderTotalCharged(result.total_amount ?? orderTotal);
 
       // The receipt: built from the order as the server priced it, and downloaded straight away.
       const receiptData: ReceiptData = {
@@ -270,7 +278,7 @@ const CheckoutPage = () => {
         address: [address.trim(), `${county} CBD`].filter(Boolean).join(", "),
         items: cart.map(({ product, qty }) => ({ title: product.title, qty, price: product.price })),
         deliveryFee: result.delivery_fee ?? deliveryFee,
-        paymentMethod: payMethod === "wallet" ? "Wallet" : "M-Pesa",
+        paymentMethod: payMethod === "wallet" ? "Wallet" : "Card/Mobile Money",
         paid: false,
       };
       setReceipt(receiptData);
@@ -293,7 +301,7 @@ const CheckoutPage = () => {
         const payData = await payRes.json();
 
         if (!payRes.ok || !payData.success) {
-          toast.error(payData.error || "Wallet payment failed. Try M-Pesa instead.");
+          toast.error(payData.error || "Wallet payment failed. Try card/mobile money instead.");
           setSubmitting(false);
           return;
         }
@@ -308,8 +316,8 @@ const CheckoutPage = () => {
         return;
       }
 
-      // --- M-Pesa: the next screen sends the payment prompt straight away and
-      // follows it until the customer has paid (see OrderPayment). ---
+      // --- Card/mobile money via Paystack: the next screen opens the payment
+      // popup straight away and verifies the result (see OrderPayment). ---
       setOrderId(result.order_id);
       toast.success("Order placed successfully!");
       await clearCart();
@@ -361,7 +369,7 @@ const CheckoutPage = () => {
                     autoComplete="name" placeholder="e.g. Jane Wanjiku" className={`mt-1 ${fieldClass}`} />
                 </label>
                 <label className="text-xs font-semibold text-muted-foreground">
-                  Phone number (M-Pesa request goes here)
+                  Phone number (for delivery updates)
                   <input value={phone} onChange={(e) => setPhone(e.target.value)} required type="tel"
                     inputMode="tel" autoComplete="tel" placeholder="07XX XXX XXX" className={`mt-1 ${fieldClass}`} />
                 </label>
@@ -390,41 +398,68 @@ const CheckoutPage = () => {
               </div>
             </div>
 
+            {/* Where are you paying from? */}
+            <div className="rounded-lg lg:rounded-xl bg-card p-3 lg:p-4 shadow-card">
+              <h2 className="text-sm lg:text-base font-bold mb-2 lg:mb-3">Where are you paying from?</h2>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCurrency("KES")}
+                  className={`flex items-center justify-center gap-2 rounded-lg border p-2.5 text-sm font-bold transition ${currency === "KES" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
+                >
+                  Kenya (KES)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setCurrency("USD"); setPayMethod("paystack"); }}
+                  className={`flex items-center justify-center gap-2 rounded-lg border p-2.5 text-sm font-bold transition ${currency === "USD" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
+                >
+                  <Globe className="h-4 w-4" /> International (USD)
+                </button>
+              </div>
+            </div>
+
             {/* Payment Method */}
             <div className="rounded-lg lg:rounded-xl bg-card p-3 lg:p-4 shadow-card">
               <h2 className="text-sm lg:text-base font-bold mb-2 lg:mb-3">Payment Method</h2>
               <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setPayMethod("wallet")}
-                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "wallet" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
-                >
-                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-accent/10 text-accent">
-                    <Wallet className="h-4 w-4" />
-                  </div>
-                  <div className="flex-1">
-                    <div className="text-sm font-bold">CampusMart Wallet</div>
-                    <div className="text-xs text-muted-foreground">
-                      Balance: KES {walletBalance.toLocaleString()}
-                      {!walletCovers && <span className="text-destructive"> · Too low for this order</span>}
+                {currency === "KES" && (
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod("wallet")}
+                    className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "wallet" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
+                  >
+                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-accent/10 text-accent">
+                      <Wallet className="h-4 w-4" />
                     </div>
-                  </div>
-                  <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "wallet" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
-                </button>
+                    <div className="flex-1">
+                      <div className="text-sm font-bold">CampusMart Wallet</div>
+                      <div className="text-xs text-muted-foreground">
+                        Balance: KES {walletBalance.toLocaleString()}
+                        {!walletCovers && <span className="text-destructive"> · Too low for this order</span>}
+                      </div>
+                    </div>
+                    <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "wallet" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
+                  </button>
+                )}
 
                 <button
                   type="button"
-                  onClick={() => setPayMethod("mpesa")}
-                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "mpesa" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
+                  onClick={() => setPayMethod("paystack")}
+                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "paystack" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
                 >
                   <div className="flex h-9 w-9 items-center justify-center rounded-full bg-green-100 text-green-600 dark:bg-green-950">
-                    <Smartphone className="h-4 w-4" />
+                    <CreditCard className="h-4 w-4" />
                   </div>
                   <div className="flex-1">
-                    <div className="text-sm font-bold">M-Pesa</div>
-                    <div className="text-xs text-muted-foreground">You get an M-Pesa prompt on your phone right after you place the order</div>
+                    <div className="text-sm font-bold">{currency === "USD" ? "Card" : "Card / M-Pesa"}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {currency === "USD"
+                        ? "Pay securely by card via Paystack"
+                        : "Pay by card or M-Pesa in a secure popup right after you place the order"}
+                    </div>
                   </div>
-                  <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "mpesa" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
+                  <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "paystack" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
                 </button>
               </div>
               {payMethod === "wallet" && !walletCovers && (
@@ -494,7 +529,10 @@ const CheckoutPage = () => {
               <span>Total</span>
               <span className="text-accent">KES {orderTotal.toLocaleString()}</span>
             </div>
-            
+            {currency === "USD" && (
+              <p className="mt-1 text-[11px] text-muted-foreground">You'll be charged in USD at today's rate when you pay.</p>
+            )}
+
             <button
               type="submit"
               disabled={submitting}

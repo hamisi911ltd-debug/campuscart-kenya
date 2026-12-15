@@ -3,7 +3,8 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { PageShell } from "@/components/PageShell";
 import { useShop } from "@/store/shop";
-import { Wallet, Plus, ArrowDownLeft, ArrowUpRight, Loader2, Banknote, Smartphone, X } from "lucide-react";
+import { Wallet, Plus, ArrowDownLeft, ArrowUpRight, Loader2, Banknote, CreditCard, X } from "lucide-react";
+import { openPaystackPopup, PaystackCancelled } from "@/lib/paystack";
 
 interface Transaction {
   id: string;
@@ -25,7 +26,6 @@ const WalletPage = () => {
   const [loading, setLoading] = useState(true);
   const [showTopup, setShowTopup] = useState(false);
   const [amount, setAmount] = useState("");
-  const [phone, setPhone] = useState(user?.phone || "");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -59,32 +59,6 @@ const WalletPage = () => {
     }
   }, [user?.id]);
 
-  // Poll a top-up until it completes/fails or times out (~2 min).
-  const pollTopup = useCallback(async (topupId: string) => {
-    for (let i = 0; i < 40; i++) {
-      await new Promise((r) => setTimeout(r, 3000));
-      try {
-        const res = await fetch(`/api/wallet/topup?topup_id=${topupId}`);
-        if (!res.ok) continue;
-        const data = await res.json();
-        if (data.status === "completed") {
-          toast.success(`Top-up successful! KES ${Number(data.amount).toLocaleString()} added.`);
-          await loadWallet();
-          await refreshUser();
-          return;
-        }
-        if (data.status === "failed") {
-          toast.error("Top-up was not completed. No money was deducted.");
-          return;
-        }
-      } catch {
-        // keep polling
-      }
-    }
-    toast("Still waiting for M-Pesa confirmation. Pull to refresh in a moment.");
-    await loadWallet();
-  }, [loadWallet, refreshUser]);
-
   const handleTopup = async (e: FormEvent) => {
     e.preventDefault();
     if (!user?.id) return;
@@ -93,25 +67,40 @@ const WalletPage = () => {
       toast.error("Minimum top-up is KES 10");
       return;
     }
-    if (!phone.trim()) {
-      toast.error("Enter your M-Pesa number");
-      return;
-    }
     setSubmitting(true);
     try {
       const res = await fetch("/api/wallet/topup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: user.id, amount: amt, phone }),
+        body: JSON.stringify({ user_id: user.id, amount: amt }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || "Top-up failed");
+      if (!res.ok || !data.success) throw new Error(data.error || "Could not start the top-up");
 
-      toast.success(data.message || "Check your phone for the M-Pesa prompt.");
       setShowTopup(false);
       setAmount("");
-      pollTopup(data.topup_id);
+
+      const { reference } = await openPaystackPopup({
+        email: user.email || `guest-${data.topup_id}@campusmart.co.ke`,
+        amount: data.amount,
+        currency: "KES",
+        reference: data.reference,
+        metadata: { topup_id: data.topup_id },
+      });
+
+      const verifyRes = await fetch("/api/paystack/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reference }),
+      });
+      const verifyData = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok) throw new Error(verifyData.error || "We could not confirm your payment");
+
+      toast.success(`Top-up successful! KES ${amt.toLocaleString()} added.`);
+      await loadWallet();
+      await refreshUser();
     } catch (err) {
+      if (err instanceof PaystackCancelled) return;
       toast.error(err instanceof Error ? err.message : "Top-up failed");
     } finally {
       setSubmitting(false);
@@ -145,8 +134,8 @@ const WalletPage = () => {
 
         {/* Info strip */}
         <div className="flex items-center gap-2 rounded-xl bg-accent/10 px-4 py-3 text-xs text-foreground">
-          <Smartphone className="h-4 w-4 shrink-0 text-accent" />
-          Top up instantly with M-Pesa and pay for orders straight from your balance at checkout.
+          <CreditCard className="h-4 w-4 shrink-0 text-accent" />
+          Top up instantly by card or M-Pesa and pay for orders straight from your balance at checkout.
         </div>
 
         {/* Transactions */}
@@ -220,23 +209,13 @@ const WalletPage = () => {
                   className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-accent/40"
                 />
               </div>
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">M-Pesa Number</label>
-                <input
-                  type="tel"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="07XXXXXXXX"
-                  className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-accent/40"
-                />
-              </div>
               <button
                 type="submit"
                 disabled={submitting}
                 className="w-full rounded-full gradient-accent py-3 text-sm font-bold text-accent-foreground shadow-accent hover:scale-[1.02] transition disabled:opacity-50 flex items-center justify-center gap-2"
               >
-                {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
-                {submitting ? "Sending M-Pesa prompt..." : "Pay with M-Pesa"}
+                {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
+                {submitting ? "Opening payment window..." : "Pay with card / M-Pesa"}
               </button>
             </form>
           </div>

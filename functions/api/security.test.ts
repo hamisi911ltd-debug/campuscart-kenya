@@ -5,7 +5,7 @@ import { onRequestGet as sessionInfo } from "./admin/session";
 import { onRequestPost as bulkUpdate } from "./admin/bulk-update";
 import { onRequestPost as teamLogin } from "./admin/team-login";
 import { onRequestPost as sqlConsole } from "./admin/database-viewer";
-import { onRequestPost as webhook } from "./payhero/callback";
+import { onRequestPost as webhook } from "./paystack/webhook";
 import { hashPassword, verifyPassword, ensureTeamTables } from "./_lib/teamAuth";
 import { sha256Hex, resetAuthTablesCache } from "./_lib/ownerAuth";
 
@@ -15,9 +15,9 @@ function makeDb() {
   db.exec(`
     CREATE TABLE products (id TEXT PRIMARY KEY, title TEXT, category TEXT, is_available INT DEFAULT 1, updated_at TEXT);
     CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, password_hash TEXT);
-    CREATE TABLE orders (id TEXT PRIMARY KEY, total_amount REAL, delivery_fee REAL, buyer_phone TEXT, payment_status TEXT DEFAULT 'unpaid', status TEXT, payhero_reference TEXT, updated_at TEXT);
+    CREATE TABLE orders (id TEXT PRIMARY KEY, total_amount REAL, delivery_fee REAL, buyer_phone TEXT, payment_status TEXT DEFAULT 'unpaid', status TEXT, paystack_reference TEXT, currency TEXT DEFAULT 'KES', updated_at TEXT);
     CREATE TABLE order_status_history (id TEXT, order_id TEXT, status TEXT, note TEXT);
-    CREATE TABLE payhero_callback_logs (id TEXT, order_id TEXT, raw_payload TEXT);
+    CREATE TABLE paystack_callback_logs (id TEXT, reference TEXT, raw_payload TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
   `);
   const stmt = (sql: string, args: unknown[] = []) => ({
     bind: (...a: unknown[]) => stmt(sql, a),
@@ -43,7 +43,7 @@ let env: any;
 beforeEach(() => {
   resetAuthTablesCache();
   DB = makeDb();
-  env = { DB, ADMIN_PASSWORD: "a-long-secret-password-123", PAYHERO_AUTH_TOKEN: "t", PAYHERO_CHANNEL_ID: "1" };
+  env = { DB, ADMIN_PASSWORD: "a-long-secret-password-123", PAYSTACK_SECRET_KEY: "sk_test_abc", PAYSTACK_WEBHOOK_SECRET: "whsec_test" };
   DB.raw.exec("INSERT INTO products (id,title,category) VALUES ('p1','A','home')");
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -222,49 +222,70 @@ describe("SQL console", () => {
 });
 
 describe("payment webhook", () => {
-  const post = (payload: unknown) => webhook({ env, request: req("/api/payhero/callback", "POST", { body: payload }) });
+  const reference = "order_o1_1";
+
+  async function sign(body: string): Promise<string> {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.PAYSTACK_WEBHOOK_SECRET), { name: "HMAC", hash: "SHA-512" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
+    return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  const post = async (payload: unknown, { badSignature = false } = {}) => {
+    const body = JSON.stringify(payload);
+    const signature = badSignature ? "deadbeef" : await sign(body);
+    return webhook({ env, request: new Request("https://campusmart.co.ke/api/paystack/webhook", {
+      method: "POST", headers: { "Content-Type": "application/json", "x-paystack-signature": signature }, body,
+    }) });
+  };
   const order = () => DB.raw.prepare("SELECT payment_status FROM orders WHERE id='o1'").get() as any;
 
   beforeEach(() => {
-    DB.raw.exec("INSERT INTO orders (id,total_amount,delivery_fee,buyer_phone,payment_status,status,payhero_reference) VALUES ('o1',1000,129,'0712345678','requested','confirmed','REF-1')");
+    DB.raw.exec("INSERT INTO orders (id,total_amount,delivery_fee,buyer_phone,payment_status,status,currency) VALUES ('o1',1000,129,'0712345678','unpaid','confirmed','KES')");
   });
 
-  const payheroSays = (status: string, amount: number) =>
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ status, amount, external_reference: "o1", mpesa_receipt_number: "ABC123" }), { status: 200 })));
+  const paystackSays = (status: string, amount: number) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ status: true, data: { status, amount: amount * 100, currency: "KES", reference, id: "ABC123" } }), { status: 200 })));
 
-  it("a FORGED 'success' message does not mark the order paid when PayHero says it isn't", async () => {
-    payheroSays("PENDING", 0);
-    await post({ external_reference: "o1", status: "SUCCESS", amount: 1000 });
-    expect(order().payment_status).toBe("requested");
+  it("a FORGED 'success' message does not mark the order paid when Paystack says it isn't", async () => {
+    paystackSays("failed", 0);
+    await post({ event: "charge.success", data: { reference, status: "success", amount: 100000 } });
+    expect(order().payment_status).toBe("unpaid");
   });
 
-  it("a forged message for an order with no payment started is ignored", async () => {
-    DB.raw.exec("UPDATE orders SET payhero_reference = NULL");
+  it("a request with an invalid signature is ignored before Paystack is even asked", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await post({ external_reference: "o1", status: "SUCCESS" });
-    expect(order().payment_status).toBe("requested");
+    await post({ event: "charge.success", data: { reference, status: "success", amount: 100000 } }, { badSignature: true });
+    expect(order().payment_status).toBe("unpaid");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("settles only when PayHero itself confirms the payment and the amount covers it", async () => {
-    payheroSays("SUCCESS", 1000);
-    await post({ external_reference: "o1", status: "FAILED" }); // even a lying body can't stop/force it - PayHero decides
+  it("a forged reference for an order that was never paid against is ignored", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ status: true, data: { status: "success", amount: 100000, currency: "KES", reference: "order_no-such-order_1" } }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await post({ event: "charge.success", data: { reference: "order_no-such-order_1", status: "success" } });
+    expect(order().payment_status).toBe("unpaid");
+  });
+
+  it("settles only when Paystack itself confirms the payment and the amount covers it", async () => {
+    paystackSays("success", 1000);
+    await post({ event: "charge.success", data: { reference, status: "failed" } }); // even a lying body can't stop/force it - Paystack decides
     expect(order().payment_status).toBe("paid");
   });
 
   it("does not release an order when the amount paid is too small", async () => {
-    payheroSays("SUCCESS", 10);
-    await post({ external_reference: "o1", status: "SUCCESS", amount: 1000 });
-    expect(order().payment_status).toBe("requested");
+    paystackSays("success", 10);
+    await post({ event: "charge.success", data: { reference, status: "success", amount: 100000 } });
+    expect(order().payment_status).toBe("unpaid");
   });
 
   it("forged wallet top-ups are ignored too", async () => {
-    DB.raw.exec(`CREATE TABLE wallet_topups (id TEXT PRIMARY KEY, user_id TEXT, amount REAL, phone_number TEXT, status TEXT, payhero_reference TEXT, updated_at TEXT);
+    DB.raw.exec(`CREATE TABLE wallet_topups (id TEXT PRIMARY KEY, user_id TEXT, amount REAL, phone_number TEXT, status TEXT, paystack_reference TEXT, updated_at TEXT);
                  CREATE TABLE user_wallets (id TEXT, user_id TEXT UNIQUE, balance REAL DEFAULT 0, total_earned REAL DEFAULT 0, total_spent REAL DEFAULT 0, created_at TEXT, updated_at TEXT);`);
-    DB.raw.exec("INSERT INTO wallet_topups (id,user_id,amount,phone_number,status,payhero_reference) VALUES ('w1','u1',150000,'0712','pending','REF-W')");
-    payheroSays("PENDING", 0);
-    await post({ external_reference: "WALLET-w1", status: "SUCCESS", amount: 150000 });
+    DB.raw.exec("INSERT INTO wallet_topups (id,user_id,amount,phone_number,status) VALUES ('w1','u1',150000,'0712','pending')");
+    const walletRef = "wallet_w1_1";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ status: true, data: { status: "failed", amount: 0, currency: "KES", reference: walletRef } }), { status: 200 })));
+    await post({ event: "charge.success", data: { reference: walletRef, status: "success", amount: 15000000 } });
     expect((DB.raw.prepare("SELECT status FROM wallet_topups WHERE id='w1'").get() as any).status).toBe("pending");
     expect(DB.raw.prepare("SELECT * FROM user_wallets").all()).toHaveLength(0);
   });

@@ -1,8 +1,8 @@
-// Shared wallet top-up settlement, used by the PayHero webhook
-// (functions/api/payhero/callback.ts) and the top-up status poll
-// (functions/api/wallet/topup.ts GET) so there is exactly one place that
-// credits a customer wallet when an M-Pesa top-up succeeds.
-import type { ParsedCallback } from "./payhero";
+// Shared wallet top-up settlement, used by the Paystack verify endpoint,
+// webhook and admin recheck (see functions/api/_lib/paystackSettle.ts) so
+// there is exactly one place that credits a customer wallet when a top-up
+// succeeds.
+import type { ParsedCallback } from "./paystack";
 
 interface Env {
   DB: D1Database;
@@ -51,11 +51,23 @@ export async function ensureWalletTables(env: Env): Promise<void> {
       amount REAL NOT NULL,
       phone_number TEXT,
       payhero_reference TEXT,
+      paystack_reference TEXT,
       status TEXT DEFAULT 'pending',
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
   `).run();
+
+  // The table may already exist from before Paystack - add the column if so.
+  try {
+    const { results } = await env.DB.prepare("PRAGMA table_info(wallet_topups)").all<{ name: string }>();
+    const have = new Set((results || []).map((r) => r.name));
+    if (!have.has("paystack_reference")) {
+      await env.DB.prepare("ALTER TABLE wallet_topups ADD COLUMN paystack_reference TEXT").run();
+    }
+  } catch (err) {
+    console.error("Could not add wallet_topups.paystack_reference:", err);
+  }
 }
 
 // Returns the user's wallet row, creating it (balance 0) if it doesn't exist.
@@ -76,8 +88,8 @@ export async function getOrCreateWallet(env: Env, userId: string) {
   return wallet;
 }
 
-// Credits a customer wallet from a completed M-Pesa top-up. Idempotent: a
-// top-up already marked completed/failed is ignored so repeated callbacks or a
+// Credits a customer wallet from a completed top-up. Idempotent: a top-up
+// already marked completed/failed is ignored so repeated callbacks or a
 // manual status re-check can't double-credit.
 export async function settleWalletTopup(env: Env, topupId: string, parsed: ParsedCallback): Promise<boolean> {
   await ensureWalletTables(env);
@@ -110,7 +122,7 @@ export async function settleWalletTopup(env: Env, topupId: string, parsed: Parse
       crypto.randomUUID(),
       topup.user_id,
       amount,
-      `M-Pesa top-up${parsed.receiptNumber ? ` · ${parsed.receiptNumber}` : ""}`,
+      `Wallet top-up${parsed.receiptNumber ? ` · ${parsed.receiptNumber}` : ""}`,
       topup.id,
       balanceBefore,
       balanceAfter

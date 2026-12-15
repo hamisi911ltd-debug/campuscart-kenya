@@ -1,14 +1,12 @@
-// Cloudflare Pages Function - Admin manual fallback to recheck a payment with PayHero
-// directly, in case a webhook callback was missed or the payload shape didn't
-// match what functions/api/_lib/payhero.ts expects.
-import { checkTransactionStatus, parseCallbackPayload } from "../_lib/payhero";
-import { settleOrderPayment } from "../_lib/settlePayment";
+// Cloudflare Pages Function - Admin manual fallback to recheck a payment with
+// Paystack directly, in case the webhook was missed and the customer never
+// came back to trigger the client-side verify call.
+import type { PaystackEnv } from "../_lib/paystack";
+import { settleByReference } from "../_lib/paystackSettle";
 import { hasPermission } from "../_lib/teamAuth";
 
-interface Env {
+interface Env extends PaystackEnv {
   DB: D1Database;
-  PAYHERO_AUTH_TOKEN: string;
-  PAYHERO_CHANNEL_ID: string;
 }
 
 export async function onRequestGet(context: { env: Env; request: Request }) {
@@ -38,24 +36,24 @@ export async function onRequestGet(context: { env: Env; request: Request }) {
     });
   }
 
-  if (!order.payhero_reference) {
-    return new Response(JSON.stringify({ error: "No PayHero reference on this order yet" }), {
+  if (!order.paystack_reference) {
+    return new Response(JSON.stringify({ error: "No Paystack reference on this order yet" }), {
       status: 400,
       headers: { "Content-Type": "application/json" },
     });
   }
 
-  const { raw } = await checkTransactionStatus(env, order.payhero_reference as string);
-  const parsed = parseCallbackPayload({ external_reference: orderId, ...raw });
-
-  const applied = await settleOrderPayment(env, order, parsed);
+  const previousPaymentStatus = order.payment_status;
+  const result = await settleByReference(env, order.paystack_reference as string);
+  const updated = await env.DB.prepare("SELECT payment_status FROM orders WHERE id = ?")
+    .bind(orderId).first<{ payment_status: string }>();
 
   return new Response(JSON.stringify({
-    success: true,
-    previous_payment_status: order.payment_status,
-    payhero_status: parsed.status,
-    order_updated: applied,
-    raw,
+    success: result.ok,
+    error: result.ok ? undefined : result.error,
+    previous_payment_status: previousPaymentStatus,
+    paystack_status: updated?.payment_status,
+    order_updated: result.ok && !result.alreadyPaid,
   }), {
     headers: { "Content-Type": "application/json" },
   });

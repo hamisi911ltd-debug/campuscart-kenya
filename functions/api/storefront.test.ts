@@ -13,8 +13,7 @@ import { onRequestPost as availability } from "./availability";
 import { DatabaseSync } from "node:sqlite";
 import { onRequestGet as listReviews, onRequestPost as postReview, resetReviewColumnsCache } from "./reviews/[product_id]";
 import { onRequestPost as uploadReviewPhoto } from "./reviews/upload";
-import { onRequestPost as pay } from "./payhero/pay";
-import { onRequestGet as orderStatus } from "./payhero/order-status";
+import { onRequestPost as verify } from "./paystack/verify";
 import { onRequestPut as updateOrder } from "./admin/orders";
 import { onRequestGet as adminReviews, onRequestDelete as deleteReview } from "./admin/reviews";
 import { onRequestPost as checkout } from "./checkout";
@@ -27,7 +26,8 @@ function makeDb() {
     CREATE TABLE products (id TEXT PRIMARY KEY, title TEXT);
     CREATE TABLE users (id TEXT PRIMARY KEY, full_name TEXT, email TEXT);
     CREATE TABLE orders (id TEXT PRIMARY KEY, buyer_id TEXT, total_amount REAL, delivery_fee REAL, buyer_phone TEXT,
-      payment_status TEXT DEFAULT 'unpaid', status TEXT, payhero_reference TEXT, updated_at TEXT, delivered_at TEXT);
+      payment_status TEXT DEFAULT 'unpaid', status TEXT, payhero_reference TEXT, paystack_reference TEXT,
+      currency TEXT DEFAULT 'KES', updated_at TEXT, delivered_at TEXT);
     CREATE TABLE order_items (id TEXT, order_id TEXT, product_id TEXT);
     CREATE TABLE order_status_history (id TEXT, order_id TEXT, status TEXT, note TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE product_reviews (id TEXT PRIMARY KEY, product_id TEXT, buyer_id TEXT, rating INT, comment TEXT,
@@ -61,7 +61,7 @@ beforeEach(() => {
   live.inStock = null;
   live.throws = false;
   DB = makeDb();
-  env = { DB, PAYHERO_AUTH_TOKEN: "t", PAYHERO_CHANNEL_ID: "1", STORAGE: { put: vi.fn(async () => {}) } };
+  env = { DB, PAYSTACK_SECRET_KEY: "sk_test_abc", PAYSTACK_WEBHOOK_SECRET: "whsec_test", STORAGE: { put: vi.fn(async () => {}) } };
   DB.raw.exec("INSERT INTO products (id,title) VALUES ('p1','Phone')");
   DB.raw.exec("INSERT INTO users (id,full_name,email) VALUES ('u1','Wanjiru Mwangi Kamau','w@x.com')");
 });
@@ -232,45 +232,45 @@ describe("checkout", () => {
   });
 });
 
-describe("paying right after Place Order", () => {
+describe("paying right after Place Order (Paystack inline popup + verify)", () => {
+  const reference = `order_${ORDER}_1`;
   beforeEach(() => {
-    DB.raw.prepare("INSERT INTO orders (id,buyer_id,total_amount,buyer_phone,payment_status,status) VALUES (?,?,?,?,?,?)")
-      .run(ORDER, "u1", 1129, "0712345678", "unpaid", "pending_confirmation");
+    resetOrderSchemaCache();
+    DB.raw.prepare("INSERT INTO orders (id,buyer_id,total_amount,buyer_phone,payment_status,status,currency) VALUES (?,?,?,?,?,?,?)")
+      .run(ORDER, "u1", 1129, "0712345678", "unpaid", "pending_confirmation", "KES");
   });
-  const order = () => DB.raw.prepare("SELECT payment_status, payhero_reference, status FROM orders WHERE id=?").get(ORDER) as any;
-  const payheroSays = (status: string, amount: number) =>
-    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
-      new Response(JSON.stringify(String(url).includes("transaction-status")
-        ? { status, amount, external_reference: ORDER, mpesa_receipt_number: "RCP1" }
-        : { reference: "REF-9", status: "QUEUED" }), { status: 200 })));
+  const order = () => DB.raw.prepare("SELECT payment_status, paystack_reference, status FROM orders WHERE id=?").get(ORDER) as any;
+  const paystackSays = (status: string, amount: number, currency = "KES") =>
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ status: true, data: { status, amount: amount * 100, currency, reference } }), { status: 200 })));
 
-  it("sends the M-Pesa prompt for the order total to the order's phone", async () => {
-    payheroSays("PENDING", 0);
-    const res = await pay(ctx(json("/api/payhero/pay", "POST", { order_id: ORDER })));
+  it("marks the order paid only when Paystack confirms it and the amount covers the total", async () => {
+    paystackSays("failed", 0);
+    let res = await verify(ctx(json("/api/paystack/verify", "POST", { reference })));
+    expect(res.status).toBe(400);
+    expect(order().payment_status).toBe("unpaid");
+
+    paystackSays("success", 10); // too small
+    res = await verify(ctx(json("/api/paystack/verify", "POST", { reference })));
+    expect(res.status).toBe(400);
+    expect(order().payment_status).toBe("unpaid");
+
+    paystackSays("success", 1129);
+    res = await verify(ctx(json("/api/paystack/verify", "POST", { reference })));
     expect(res.status).toBe(200);
-    expect(order()).toMatchObject({ payment_status: "requested", payhero_reference: "REF-9" });
-    const sent = JSON.parse((vi.mocked(fetch).mock.calls[0][1] as any).body);
-    expect(sent).toMatchObject({ amount: 1129, phone_number: "254712345678", external_reference: ORDER });
+    expect(order()).toMatchObject({ payment_status: "paid", paystack_reference: reference, status: "processing" });
   });
 
-  it("caps repeated prompts and rejects junk ids", async () => {
-    payheroSays("PENDING", 0);
-    for (let i = 0; i < 6; i++) await pay(ctx(json("/api/payhero/pay", "POST", { order_id: ORDER })));
-    expect((await pay(ctx(json("/api/payhero/pay", "POST", { order_id: ORDER })))).status).toBe(429);
-    expect((await pay(ctx(json("/api/payhero/pay", "POST", { order_id: "1 OR 1=1" })))).status).toBe(400);
+  it("rejects a reference for a currency that doesn't match the order", async () => {
+    paystackSays("success", 1129, "USD");
+    const res = await verify(ctx(json("/api/paystack/verify", "POST", { reference })));
+    expect(res.status).toBe(400);
+    expect(order().payment_status).toBe("unpaid");
   });
 
-  it("marks the order paid only when PayHero confirms it and the amount covers the total", async () => {
-    payheroSays("PENDING", 0);
-    await pay(ctx(json("/api/payhero/pay", "POST", { order_id: ORDER })));
-    const poll = () => orderStatus(ctx(json(`/api/payhero/order-status?order_id=${ORDER}`, "GET")));
-
-    payheroSays("SUCCESS", 10); // too small
-    expect(((await (await poll()).json()) as any).payment_status).toBe("requested");
-
-    payheroSays("SUCCESS", 1129);
-    expect(((await (await poll()).json()) as any).payment_status).toBe("paid");
-    expect(order().status).toBe("processing");
+  it("rejects junk references", async () => {
+    expect((await verify(ctx(json("/api/paystack/verify", "POST", { reference: "not-ours" })))).status).toBe(400);
+    expect((await verify(ctx(json("/api/paystack/verify", "POST", {})))).status).toBe(400);
   });
 });
 
@@ -338,7 +338,7 @@ describe("pricing rule", () => {
 });
 
 describe("WhatsApp receipt after payment", () => {
-  it("sends the customer a full receipt once PayHero confirms the payment", async () => {
+  it("sends the customer a full receipt once Paystack confirms the payment", async () => {
     env.TWILIO_ACCOUNT_SID = "ACtest";
     env.TWILIO_AUTH_TOKEN = "token";
     env.TWILIO_WHATSAPP_FROM = "+14155238886";
@@ -347,18 +347,20 @@ describe("WhatsApp receipt after payment", () => {
     DB.raw.exec("ALTER TABLE orders ADD COLUMN notes TEXT; ALTER TABLE orders ADD COLUMN delivery_address TEXT; ALTER TABLE orders ADD COLUMN created_at TEXT");
     DB.raw.exec("CREATE TABLE product_sources (product_id TEXT, listing_id TEXT, source_price REAL)");
     DB.raw.exec("INSERT INTO product_sources VALUES ('p1','98765',300)");
-    DB.raw.prepare("INSERT INTO orders (id,buyer_id,total_amount,delivery_fee,buyer_phone,payment_status,status,payhero_reference,notes,delivery_address) VALUES (?,?,?,?,?,?,?,?,?,?)")
-      .run(ORDER, "u1", 1129, 129, "0712345678", "requested", "confirmed", "REF-1", "Recipient: Jane W | Rider note: call me", "Kimathi House, Nairobi CBD");
+    DB.raw.prepare("INSERT INTO orders (id,buyer_id,total_amount,delivery_fee,buyer_phone,payment_status,status,notes,delivery_address,currency) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run(ORDER, "u1", 1129, 129, "0712345678", "unpaid", "confirmed", "Recipient: Jane W | Rider note: call me", "Kimathi House, Nairobi CBD", "KES");
     DB.raw.prepare("INSERT INTO order_items (id,order_id,product_id,product_title,quantity,price_at_purchase) VALUES ('i1',?,'p1','Phone X 128GB',2,500)").run(ORDER);
 
+    const reference = `order_${ORDER}_1`;
     const fetchMock = vi.fn(async (url: string) =>
-      new Response(JSON.stringify(String(url).includes("transaction-status")
-        ? { status: "SUCCESS", amount: 1129, external_reference: ORDER, mpesa_receipt_number: "RCP99" }
-        : {}), { status: 200 }));
+      new Response(String(url).includes("transaction/verify")
+        ? JSON.stringify({ status: true, data: { status: "success", amount: 112900, currency: "KES", reference, id: "RCP99" } })
+        : "{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const res = await orderStatus(ctx(json(`/api/payhero/order-status?order_id=${ORDER}`, "GET")));
-    expect(((await res.json()) as any).payment_status).toBe("paid");
+    const res = await verify(ctx(json("/api/paystack/verify", "POST", { reference })));
+    expect(res.status).toBe(200);
+    expect((DB.raw.prepare("SELECT payment_status FROM orders WHERE id=?").get(ORDER) as any).payment_status).toBe("paid");
 
     const bodies = fetchMock.mock.calls
       .filter((c) => String(c[0]).includes("api.twilio.com"))

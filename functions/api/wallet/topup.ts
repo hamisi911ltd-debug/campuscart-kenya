@@ -1,13 +1,17 @@
-// Cloudflare Pages Function - Customer wallet top-up via M-Pesa (PayHero STK push)
-//   POST  { user_id, amount, phone }  -> initiates an STK push, records a pending top-up
-//   GET   ?topup_id=...               -> polls the top-up status (pending/completed/failed)
-import { initiateStkPush, checkTransactionStatus, parseCallbackPayload } from "../_lib/payhero";
-import { ensureWalletTables, settleWalletTopup } from "../_lib/settleWallet";
+// Cloudflare Pages Function - Customer wallet top-up via Paystack (KES only)
+//   POST  { user_id, amount }  -> records a pending top-up, returns a reference for the
+//                                 frontend to open the Paystack inline popup with
+//   GET   ?topup_id=...        -> polls the top-up status (pending/completed/failed);
+//                                 if a Paystack reference was already recorded, rechecks it
+import { makeWalletReference, type PaystackEnv } from "../_lib/paystack";
+import { settleByReference } from "../_lib/paystackSettle";
+import { ensureWalletTables } from "../_lib/settleWallet";
 
-interface Env {
+interface Env extends PaystackEnv {
   DB: D1Database;
-  PAYHERO_AUTH_TOKEN: string;
-  PAYHERO_CHANNEL_ID: string;
+  TWILIO_ACCOUNT_SID?: string;
+  TWILIO_AUTH_TOKEN?: string;
+  TWILIO_WHATSAPP_FROM?: string;
 }
 
 const json = (data: unknown, status = 200) =>
@@ -23,47 +27,28 @@ export async function onRequestPost(context: { env: Env; request: Request }) {
   const { env, request } = context;
 
   try {
-    const body = await request.json() as { user_id?: string; amount?: number; phone?: string };
+    const body = await request.json() as { user_id?: string; amount?: number };
     const userId = body.user_id;
     const amount = Number(body.amount);
-    const phone = (body.phone || "").trim();
 
     if (!userId) return json({ success: false, error: "User ID is required" }, 400);
     if (!amount || amount < MIN_TOPUP) return json({ success: false, error: `Minimum top-up is KES ${MIN_TOPUP}` }, 400);
     if (amount > MAX_TOPUP) return json({ success: false, error: `Maximum top-up is KES ${MAX_TOPUP.toLocaleString()}` }, 400);
-    if (!phone) return json({ success: false, error: "Enter the M-Pesa number to charge" }, 400);
 
     await ensureWalletTables(env);
 
     const topupId = crypto.randomUUID();
     await env.DB.prepare(`
-      INSERT INTO wallet_topups (id, user_id, amount, phone_number, status)
-      VALUES (?, ?, ?, ?, 'pending')
-    `).bind(topupId, userId, Math.round(amount), phone).run();
-
-    const origin = new URL(request.url).origin;
-    const stk = await initiateStkPush(env, {
-      amount: Math.round(amount),
-      phoneNumber: phone,
-      externalReference: `WALLET-${topupId}`,
-      callbackUrl: `${origin}/api/payhero/callback`,
-    });
-
-    if (!stk.success) {
-      await env.DB.prepare("UPDATE wallet_topups SET status = 'failed' WHERE id = ?").bind(topupId).run();
-      return json({ success: false, error: "Could not start M-Pesa payment. Please try again.", details: stk.raw }, 502);
-    }
-
-    if (stk.reference) {
-      await env.DB.prepare("UPDATE wallet_topups SET payhero_reference = ? WHERE id = ?")
-        .bind(stk.reference, topupId).run();
-    }
+      INSERT INTO wallet_topups (id, user_id, amount, status)
+      VALUES (?, ?, ?, 'pending')
+    `).bind(topupId, userId, Math.round(amount)).run();
 
     return json({
       success: true,
       topup_id: topupId,
-      reference: stk.reference,
-      message: "Check your phone and enter your M-Pesa PIN to complete the top-up.",
+      reference: makeWalletReference(topupId),
+      currency: "KES",
+      amount: Math.round(amount),
     });
   } catch (error: any) {
     console.error("Wallet top-up error:", error);
@@ -79,22 +64,19 @@ export async function onRequestGet(context: { env: Env; request: Request }) {
   await ensureWalletTables(env);
 
   let topup = await env.DB.prepare(
-    "SELECT id, user_id, amount, status, payhero_reference FROM wallet_topups WHERE id = ?"
+    "SELECT id, user_id, amount, status, paystack_reference FROM wallet_topups WHERE id = ?"
   ).bind(topupId).first<any>();
 
   if (!topup) return json({ success: false, error: "Top-up not found" }, 404);
 
-  // If still pending, ask PayHero directly in case the webhook was missed.
-  if (topup.status === "pending" && topup.payhero_reference) {
+  // Still pending but we already have a Paystack reference for it (the browser called
+  // /api/paystack/verify but may not have gotten a response) - recheck directly.
+  if (topup.status === "pending" && topup.paystack_reference) {
     try {
-      const { raw } = await checkTransactionStatus(env, topup.payhero_reference);
-      const parsed = parseCallbackPayload({ external_reference: `WALLET-${topupId}`, ...raw });
-      if (parsed.status !== "unknown") {
-        await settleWalletTopup(env, topupId, parsed);
-        topup = await env.DB.prepare("SELECT id, user_id, amount, status FROM wallet_topups WHERE id = ?")
-          .bind(topupId).first<any>();
-      }
-    } catch (e) {
+      await settleByReference(env, topup.paystack_reference);
+      topup = await env.DB.prepare("SELECT id, user_id, amount, status FROM wallet_topups WHERE id = ?")
+        .bind(topupId).first<any>();
+    } catch {
       // Non-fatal: fall through and return the last known status.
     }
   }

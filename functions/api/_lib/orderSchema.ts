@@ -13,6 +13,8 @@ const REQUIRED: Record<string, Array<[string, string]>> = {
     ["delivery_fee", "REAL DEFAULT 0"],
     ["payment_status", "TEXT DEFAULT 'unpaid'"],
     ["payhero_reference", "TEXT"],
+    ["paystack_reference", "TEXT"],
+    ["currency", "TEXT DEFAULT 'KES'"],
     ["confirmed_at", "TEXT"],
     ["confirmed_by", "TEXT"],
     ["delivery_latitude", "REAL"],

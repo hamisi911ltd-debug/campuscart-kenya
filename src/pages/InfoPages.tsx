@@ -147,7 +147,7 @@ export const PrivacyPage = () => (
         <h2>Who we share it with</h2>
         <ul>
           <li><strong>Delivery:</strong> the rider and our team receive your name, phone number and delivery location so the order can reach you.</li>
-          <li><strong>PayHero and Safaricom M-Pesa:</strong> process your payment.</li>
+          <li><strong>Paystack and Safaricom M-Pesa:</strong> process your payment.</li>
           <li><strong>WhatsApp:</strong> we may message you about your order, and our team receives order details by WhatsApp.</li>
           <li><strong>Cloudflare:</strong> hosts the website and its database.</li>
           <li><strong>Google:</strong> provides sign-in, maps for choosing your location and, through Google AdSense, the ads shown on the site.</li>

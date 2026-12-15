@@ -3,8 +3,10 @@
 interface Env {
   DB: D1Database;
   STORAGE: R2Bucket;
-  PAYHERO_AUTH_TOKEN: string;
-  PAYHERO_CHANNEL_ID: string;
+  PAYSTACK_SECRET_KEY: string;
+  PAYSTACK_WEBHOOK_SECRET: string;
+  /** KES per 1 USD, used to convert KES prices for international (USD) checkout. */
+  PAYSTACK_USD_RATE?: string;
 }
 
 interface PagesFunction<Env = unknown> {

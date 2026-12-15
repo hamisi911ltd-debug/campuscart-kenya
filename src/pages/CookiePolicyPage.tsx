@@ -49,7 +49,7 @@ const CookiePolicyPage = () => (
           <li><strong>Google AdSense</strong>: we show ads served by Google. Google and its partners may use cookies to show and measure ads and, depending on your settings, to personalise them. You can manage ad personalisation at google.com/settings/ads.</li>
           <li><strong>Google Sign-In</strong>: if you choose to sign in with Google, Google may set its own cookies under the Google privacy policy.</li>
           <li><strong>Google Maps</strong>: used when you pick your delivery location. Google may set cookies when the map loads.</li>
-          <li><strong>PayHero / M-Pesa</strong>: payments are made through an M-Pesa prompt on your phone. We never see your M-Pesa PIN.</li>
+          <li><strong>Paystack</strong>: card and M-Pesa payments are processed by Paystack in a secure popup. We never see your card details or M-Pesa PIN.</li>
           <li><strong>WhatsApp</strong>: when you share a product or send order details, WhatsApp opens in its own app or tab under its own terms.</li>
         </ul>
       </section>

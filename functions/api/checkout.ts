@@ -10,7 +10,11 @@ interface Env {
   TWILIO_ACCOUNT_SID?: string;
   TWILIO_AUTH_TOKEN?: string;
   TWILIO_WHATSAPP_FROM?: string;
+  /** KES per 1 USD, used to convert KES prices for international (USD) checkout. */
+  PAYSTACK_USD_RATE?: string;
 }
+
+const DEFAULT_USD_RATE = 150;
 
 // Flat delivery fee for every order. Keep in sync with DELIVERY_FEE in
 // src/data/deliveryAreas.ts (the frontend can't import from functions/).
@@ -33,6 +37,8 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       notes?: string;
       order_number?: string;
       payment_method?: string;
+      /** "KES" (default, local buyer) or "USD" (international buyer, paying via Paystack cards). */
+      currency?: string;
       // Kilimall-style delivery details
       recipient_name?: string;
       alt_phone?: string;
@@ -149,10 +155,18 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       }), { status: 409, headers: { "Content-Type": "application/json" } });
     }
 
-    // Flat delivery fee
-    const subtotal = body.items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-    const delivery_fee = DELIVERY_FEE;
-    const total_amount = subtotal + delivery_fee;
+    // Prices in the catalogue, and the flat delivery fee, are always KES. An international
+    // buyer pays in USD, converted from that KES total via a rate the admin sets - the order
+    // itself is then stored and shown in whichever one currency was actually charged.
+    const currency = body.currency === "USD" ? "USD" : "KES";
+    const usdRate = Number(context.env.PAYSTACK_USD_RATE) || DEFAULT_USD_RATE;
+    const subtotalKes = body.items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+    const deliveryFeeKes = DELIVERY_FEE;
+    const totalKes = subtotalKes + deliveryFeeKes;
+    const toCharged = (kes: number) => currency === "USD" ? Math.round((kes / usdRate) * 100) / 100 : kes;
+    const subtotal = toCharged(subtotalKes);
+    const delivery_fee = toCharged(deliveryFeeKes);
+    const total_amount = toCharged(totalKes);
 
     // Get product details for the order confirmation. title/image are also
     // snapshotted onto order_items below so this order's history stays
@@ -205,8 +219,8 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     const orderNumber = `CM${orderId.slice(-8)}`;
 
     await context.env.DB.prepare(`
-      INSERT INTO orders (id, buyer_id, seller_id, total_amount, delivery_fee, delivery_address, delivery_latitude, delivery_longitude, buyer_phone, notes, status, payment_status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'unpaid')
+      INSERT INTO orders (id, buyer_id, seller_id, total_amount, delivery_fee, delivery_address, delivery_latitude, delivery_longitude, buyer_phone, notes, status, payment_status, currency)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'unpaid', ?)
     `).bind(
       orderId,
       buyerRowId,
@@ -217,10 +231,12 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       body.delivery_latitude || null,
       body.delivery_longitude || null,
       buyerInfo.phone,
-      orderNotes
+      orderNotes,
+      currency
     ).run();
 
-    // Create order items, snapshotting product title/image at purchase time
+    // Create order items, snapshotting product title/image at purchase time (priced in
+    // whichever currency this order was charged in, same conversion as the order total).
     for (let i = 0; i < body.items.length; i++) {
       const item = body.items[i];
       const detail = productDetails[i];
@@ -234,7 +250,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
         detail?.title || null,
         detail?.image_url || null,
         item.quantity,
-        item.price
+        toCharged(item.price)
       ).run();
     }
 
@@ -243,8 +259,8 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       VALUES (?, ?, 'confirmed', 'Order placed - item availability verified live with the supplier. Awaiting payment.')
     `).bind(crypto.randomUUID(), orderId).run();
 
-    // No WhatsApp message goes out here. The customer is sent their M-Pesa prompt next, and both the
-    // shop owner and the customer are messaged only once PayHero has confirmed the payment
+    // No WhatsApp message goes out here. The customer pays via the Paystack popup next, and both the
+    // shop owner and the customer are messaged only once Paystack has confirmed the payment
     // (see settleOrderPayment).
 
     return new Response(JSON.stringify({
@@ -254,6 +270,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       subtotal,
       delivery_fee,
       total_amount,
+      currency,
     }), {
       headers: { "Content-Type": "application/json" },
     });

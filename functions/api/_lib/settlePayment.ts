@@ -1,10 +1,10 @@
-// Shared order-settlement logic, used by both the PayHero webhook
-// (functions/api/payhero/callback.ts) and the admin manual recheck fallback
-// (functions/api/payhero/status.ts) so there is exactly one place that marks
-// an order paid/failed. Single-vendor store: the M-Pesa STK push already
-// deposits the full amount into the owner's PayHero account, so there is no
-// seller wallet to credit or platform commission to skim.
-import type { ParsedCallback } from "./payhero";
+// Shared order-settlement logic, used by both the Paystack verify endpoint
+// (functions/api/paystack/verify.ts) and the webhook/admin recheck fallback
+// (functions/api/paystack/webhook.ts, functions/api/paystack/status.ts) so
+// there is exactly one place that marks an order paid/failed. Single-vendor
+// store: Paystack already deposits the full amount into the owner's account,
+// so there is no seller wallet to credit or platform commission to skim.
+import type { ParsedCallback } from "./paystack";
 import { normalizeKenyanPhone } from "./phone";
 import { sendWhatsAppMessage } from "./sendWhatsApp";
 import { shortProductTitle } from "./productTitle";
@@ -24,10 +24,15 @@ export interface OrderRow {
   total_amount: number;
   delivery_fee: number | null;
   buyer_phone?: string | null;
+  currency?: string | null;
 }
 
+const money = (n: number, currency: string) =>
+  currency === "USD" ? `$${(Number(n) || 0).toFixed(2)}` : `KES ${Math.round(Number(n) || 0).toLocaleString("en-KE")}`;
+
 /** The receipt the customer gets on WhatsApp the moment their payment is confirmed. */
-export async function buildReceiptMessage(env: Env, order: OrderRow, mpesaReceipt?: string): Promise<string> {
+export async function buildReceiptMessage(env: Env, order: OrderRow, paystackReceipt?: string): Promise<string> {
+  const currency = (order.currency || "KES").toUpperCase();
   let lines: string[] = [];
   let subtotal = 0;
   try {
@@ -39,7 +44,7 @@ export async function buildReceiptMessage(env: Env, order: OrderRow, mpesaReceip
       const price = Number(item.price_at_purchase) || 0;
       subtotal += qty * price;
       const name = shortProductTitle(item.product_title || "Item");
-      lines.push(`• ${qty} x ${name} - KES ${(qty * price).toLocaleString("en-KE")}`);
+      lines.push(`• ${qty} x ${name} - ${money(qty * price, currency)}`);
     }
   } catch { /* the receipt still goes out without the item list */ }
   const total = Number(order.total_amount) || 0;
@@ -49,12 +54,12 @@ export async function buildReceiptMessage(env: Env, order: OrderRow, mpesaReceip
     "*CampusMart Kenya - Payment Receipt*",
     "",
     `Order: *${number}*`,
-    `Status: *PAID* ${mpesaReceipt ? "(M-Pesa " + mpesaReceipt + ")" : ""}`.trim(),
+    `Status: *PAID* ${paystackReceipt ? "(ref " + paystackReceipt + ")" : ""}`.trim(),
     "",
     ...(lines.length ? [...lines, ""] : []),
-    ...(subtotal > 0 ? [`Subtotal: KES ${subtotal.toLocaleString("en-KE")}`] : []),
-    `Delivery (CBD): KES ${delivery.toLocaleString("en-KE")}`,
-    `*Total paid: KES ${total.toLocaleString("en-KE")}*`,
+    ...(subtotal > 0 ? [`Subtotal: ${money(subtotal, currency)}`] : []),
+    `Delivery (CBD): ${money(delivery, currency)}`,
+    `*Total paid: ${money(total, currency)}*`,
     "",
     "Your order is confirmed and being prepared for delivery.",
     "Track it anytime: campusmart.co.ke/orders",
@@ -76,7 +81,7 @@ export async function settleOrderPayment(env: Env, order: OrderRow, parsed: Pars
     await env.DB.prepare(`
       INSERT INTO order_status_history (id, order_id, status, note)
       VALUES (?, ?, 'paid', ?)
-    `).bind(crypto.randomUUID(), order.id, parsed.receiptNumber ? `M-Pesa receipt ${parsed.receiptNumber}` : "Payment confirmed").run();
+    `).bind(crypto.randomUUID(), order.id, parsed.receiptNumber ? `Paystack ref ${parsed.receiptNumber}` : "Payment confirmed").run();
 
     await env.DB.prepare(`
       INSERT INTO order_status_history (id, order_id, status, note)
@@ -118,7 +123,7 @@ export async function settleOrderPayment(env: Env, order: OrderRow, parsed: Pars
 
   await env.DB.prepare(`
     INSERT INTO order_status_history (id, order_id, status, note)
-    VALUES (?, ?, 'payment_failed', 'M-Pesa payment was not completed')
+    VALUES (?, ?, 'payment_failed', 'Payment was not completed')
   `).bind(crypto.randomUUID(), order.id).run();
 
   return true;
