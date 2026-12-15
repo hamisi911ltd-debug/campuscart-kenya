@@ -9,6 +9,9 @@ interface OrderPaymentProps {
   /** The order's total, in `currency`. */
   amount: number;
   currency: "KES" | "USD";
+  /** Minted and stored server-side at checkout, before this popup ever opens - so a
+   *  dropped callback (closed tab, 3DS hiccup) still leaves a reference pollable from the DB. */
+  reference: string;
   /** Optional - Paystack needs *some* email on the transaction; a placeholder is used if omitted. */
   email?: string;
   /** Open the Paystack popup as soon as this appears (right after Place Order). */
@@ -17,40 +20,57 @@ interface OrderPaymentProps {
 }
 
 /** Opens Paystack's inline popup for an order and verifies the result with our server. */
-export const OrderPayment = ({ orderId, amount, currency, email, autoStart = false, onPaid }: OrderPaymentProps) => {
+export const OrderPayment = ({ orderId, amount, currency, reference, email, autoStart = false, onPaid }: OrderPaymentProps) => {
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
   const started = useRef(false);
+
+  const verify = useCallback(async (ref: string) => {
+    const res = await fetch("/api/paystack/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reference: ref }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "We could not confirm your payment");
+  }, []);
 
   const pay = useCallback(async () => {
     setError("");
     setPhase("opening");
     try {
-      const { reference } = await openPaystackPopup({
-        email: email || `guest-${orderId}@campusmart.co.ke`,
+      await openPaystackPopup({
+        email: email || "customer@campusmart.co.ke",
         amount,
         currency,
-        reference: `order_${orderId}_${Date.now()}`,
+        reference,
         metadata: { order_id: orderId },
       });
 
       setPhase("verifying");
-      const res = await fetch("/api/paystack/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reference }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "We could not confirm your payment");
+      await verify(reference);
 
       setPhase("paid");
       onPaid?.();
     } catch (err) {
-      if (err instanceof PaystackCancelled) { setPhase("idle"); return; }
+      if (err instanceof PaystackCancelled) {
+        // The popup was closed without a clear success - the reference is already
+        // in our DB, so check with Paystack directly rather than assuming it failed
+        // (covers the case where payment went through but the callback never fired).
+        setPhase("verifying");
+        try {
+          await verify(reference);
+          setPhase("paid");
+          onPaid?.();
+        } catch {
+          setPhase("idle");
+        }
+        return;
+      }
       setError(err instanceof Error ? err.message : "Payment failed");
       setPhase("failed");
     }
-  }, [orderId, amount, currency, email, onPaid]);
+  }, [orderId, amount, currency, reference, email, onPaid, verify]);
 
   useEffect(() => {
     if (autoStart && !started.current) {

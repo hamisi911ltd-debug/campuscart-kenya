@@ -4,6 +4,7 @@ import { normalizeKenyanPhone } from "./_lib/phone";
 import { checkLiveAvailability } from "./_lib/availability";
 import { ensureOrderColumns } from "./_lib/orderSchema";
 import { ensureSourceTables, kilimallListingUrl, listingIdFromImages } from "./_lib/productSources";
+import { makeOrderReference } from "./_lib/paystack";
 
 interface Env {
   DB: D1Database;
@@ -217,10 +218,14 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     const orderId = crypto.randomUUID();
     // same format the Orders page derives from the id, so the number on the receipt matches everywhere
     const orderNumber = `CM${orderId.slice(-8)}`;
+    // Minted and stored now, before the Paystack popup ever opens, so a browser that
+    // never reports a success callback (closed tab, 3DS window issues, etc.) still
+    // leaves a reference a poll or webhook can recover from - never known only client-side.
+    const paystackReference = makeOrderReference(orderId);
 
     await context.env.DB.prepare(`
-      INSERT INTO orders (id, buyer_id, seller_id, total_amount, delivery_fee, delivery_address, delivery_latitude, delivery_longitude, buyer_phone, notes, status, payment_status, currency)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'unpaid', ?)
+      INSERT INTO orders (id, buyer_id, seller_id, total_amount, delivery_fee, delivery_address, delivery_latitude, delivery_longitude, buyer_phone, notes, status, payment_status, currency, paystack_reference)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'unpaid', ?, ?)
     `).bind(
       orderId,
       buyerRowId,
@@ -232,7 +237,8 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       body.delivery_longitude || null,
       buyerInfo.phone,
       orderNotes,
-      currency
+      currency,
+      paystackReference
     ).run();
 
     // Create order items, snapshotting product title/image at purchase time (priced in
@@ -271,6 +277,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       delivery_fee,
       total_amount,
       currency,
+      paystack_reference: paystackReference,
     }), {
       headers: { "Content-Type": "application/json" },
     });

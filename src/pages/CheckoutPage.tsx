@@ -64,6 +64,7 @@ const CheckoutPage = () => {
   const [submitting, setSubmitting] = useState(false);
   const [orderNumber, setOrderNumber] = useState("");
   const [orderId, setOrderId] = useState("");
+  const [paystackReference, setPaystackReference] = useState("");
   const [orderTotalCharged, setOrderTotalCharged] = useState(0);
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
   // Live check of every cart item against the original listing, so the customer knows before paying.
@@ -89,8 +90,6 @@ const CheckoutPage = () => {
       .catch(() => { if (!cancelled) setStockCheck({ state: "done", soldOut: [] }); });
     return () => { cancelled = true; };
   }, [cartKey]);
-
-  const ADMIN_WHATSAPP = "254143531813";
 
   // Flat delivery fee on every order.
   const getDeliveryFee = (subtotal: number): number => (subtotal > 0 ? DELIVERY_FEE : 0);
@@ -128,6 +127,7 @@ const CheckoutPage = () => {
             <div className="mt-4">
               <OrderPayment
                 orderId={orderId}
+                reference={paystackReference}
                 amount={orderTotalCharged}
                 currency={currency}
                 email={user?.email}
@@ -141,30 +141,18 @@ const CheckoutPage = () => {
               />
             </div>
           )}
-          {receipt && (
-            <p className="mt-3 text-xs text-muted-foreground">
-              We will also send your receipt to your WhatsApp as soon as the payment is confirmed.
-            </p>
-          )}
-          {receipt && (
-            <button
-              onClick={() => downloadReceipt(receipt).catch(() => toast.error("Could not create the receipt"))}
-              className="mt-4 inline-flex items-center gap-2 rounded-full border-2 border-primary px-6 py-2.5 text-sm font-bold text-primary hover:bg-primary/5"
-            >
-              <Download className="h-4 w-4" /> Download receipt (PDF)
-            </button>
-          )}
           {receipt?.paid && (
-            <a
-              href={`https://wa.me/${ADMIN_WHATSAPP}?text=${encodeURIComponent(
-                `Hello CampusMart, I have paid for order #${receipt.orderNumber} (${currency === "USD" ? "$" + orderTotalCharged.toFixed(2) : "KES " + orderTotalCharged.toLocaleString("en-KE")}). Please confirm my order.`
-              )}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-4 inline-block rounded-full bg-green-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-green-700"
-            >
-              Confirm my paid order on WhatsApp
-            </a>
+            <>
+              <p className="mt-3 text-xs text-muted-foreground">
+                Your receipt has also been sent to your WhatsApp.
+              </p>
+              <button
+                onClick={() => downloadReceipt(receipt).catch(() => toast.error("Could not create the receipt"))}
+                className="mt-4 inline-flex items-center gap-2 rounded-full border-2 border-primary px-6 py-2.5 text-sm font-bold text-primary hover:bg-primary/5"
+              >
+                <Download className="h-4 w-4" /> Download receipt (PDF)
+              </button>
+            </>
           )}
           <div className="mt-5 flex gap-3 justify-center">
             <button 
@@ -269,7 +257,8 @@ const CheckoutPage = () => {
       if (result.order_number) setOrderNumber(result.order_number);
       setOrderTotalCharged(result.total_amount ?? orderTotal);
 
-      // The receipt: built from the order as the server priced it, and downloaded straight away.
+      // Built from the order as the server priced it; only downloaded once payment
+      // actually succeeds (wallet pays instantly below, Paystack via OrderPayment's onPaid).
       const receiptData: ReceiptData = {
         orderNumber: result.order_number || newOrderNumber,
         date: new Date(),
@@ -282,7 +271,6 @@ const CheckoutPage = () => {
         paid: false,
       };
       setReceipt(receiptData);
-      downloadReceipt(receiptData).catch((err) => console.error("Receipt failed:", err));
 
       try {
         localStorage.setItem(DETAILS_KEY, JSON.stringify({
@@ -319,6 +307,7 @@ const CheckoutPage = () => {
       // --- Card/mobile money via Paystack: the next screen opens the payment
       // popup straight away and verifies the result (see OrderPayment). ---
       setOrderId(result.order_id);
+      setPaystackReference(result.paystack_reference);
       toast.success("Order placed successfully!");
       await clearCart();
       setDone(true);

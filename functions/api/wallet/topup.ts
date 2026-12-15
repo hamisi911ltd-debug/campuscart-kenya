@@ -38,15 +38,19 @@ export async function onRequestPost(context: { env: Env; request: Request }) {
     await ensureWalletTables(env);
 
     const topupId = crypto.randomUUID();
+    // Minted and stored before the popup ever opens, so a callback that never fires
+    // (closed tab, browser killed mid-3DS, etc.) still leaves a reference a poll or
+    // webhook can recover - the reference is never known only to the client's memory.
+    const reference = makeWalletReference(topupId);
     await env.DB.prepare(`
-      INSERT INTO wallet_topups (id, user_id, amount, status)
-      VALUES (?, ?, ?, 'pending')
-    `).bind(topupId, userId, Math.round(amount)).run();
+      INSERT INTO wallet_topups (id, user_id, amount, status, paystack_reference)
+      VALUES (?, ?, ?, 'pending', ?)
+    `).bind(topupId, userId, Math.round(amount), reference).run();
 
     return json({
       success: true,
       topup_id: topupId,
-      reference: makeWalletReference(topupId),
+      reference,
       currency: "KES",
       amount: Math.round(amount),
     });

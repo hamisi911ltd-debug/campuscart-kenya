@@ -80,21 +80,41 @@ const WalletPage = () => {
       setShowTopup(false);
       setAmount("");
 
-      const { reference } = await openPaystackPopup({
-        email: user.email || `guest-${data.topup_id}@campusmart.co.ke`,
-        amount: data.amount,
-        currency: "KES",
-        reference: data.reference,
-        metadata: { topup_id: data.topup_id },
-      });
-
-      const verifyRes = await fetch("/api/paystack/verify", {
+      const reference: string = data.reference;
+      const verify = () => fetch("/api/paystack/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reference }),
+      }).then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "We could not confirm your payment");
       });
-      const verifyData = await verifyRes.json().catch(() => ({}));
-      if (!verifyRes.ok) throw new Error(verifyData.error || "We could not confirm your payment");
+
+      try {
+        await openPaystackPopup({
+          email: user.email || "customer@campusmart.co.ke",
+          amount: data.amount,
+          currency: "KES",
+          reference,
+          metadata: { topup_id: data.topup_id },
+        });
+        await verify();
+      } catch (popupErr) {
+        if (popupErr instanceof PaystackCancelled) {
+          // The popup closed without a clear success - the reference is already in our
+          // DB (set before the popup opened), so check with Paystack directly rather
+          // than assuming it failed: this is exactly the case where payment went
+          // through but the browser's success callback never fired (e.g. after 3DS).
+          // If it really was a cancel with nothing paid, this just fails quietly too.
+          try {
+            await verify();
+          } catch {
+            throw popupErr;
+          }
+        } else {
+          throw popupErr;
+        }
+      }
 
       toast.success(`Top-up successful! KES ${amt.toLocaleString()} added.`);
       await loadWallet();
