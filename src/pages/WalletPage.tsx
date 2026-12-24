@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, type FormEvent } from "react";
+import { useState, useEffect, useCallback, type FormEvent, type MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { PageShell } from "@/components/PageShell";
 import { useShop } from "@/store/shop";
-import { Wallet, Plus, ArrowDownLeft, ArrowUpRight, Loader2, Banknote, CreditCard, X } from "lucide-react";
+import { Wallet, Plus, ArrowDownLeft, ArrowUpRight, Loader2, Banknote, CreditCard, Smartphone, X } from "lucide-react";
 import { openPaystackPopup, PaystackCancelled } from "@/lib/paystack";
+import { MpesaPayment } from "@/components/MpesaPayment";
 
 interface Transaction {
   id: string;
@@ -27,6 +28,9 @@ const WalletPage = () => {
   const [showTopup, setShowTopup] = useState(false);
   const [amount, setAmount] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // Once a top-up's been started with M-Pesa, show its own "check your phone" screen
+  // inline instead of the amount form (card still goes through handleTopup directly).
+  const [mpesaTopup, setMpesaTopup] = useState<{ topupId: string } | null>(null);
 
   useEffect(() => {
     if (!user) {
@@ -58,6 +62,31 @@ const WalletPage = () => {
       setLoading(false);
     }
   }, [user?.id]);
+
+  const startMpesaTopup = async (e: MouseEvent) => {
+    e.preventDefault();
+    if (!user?.id) return;
+    const amt = Number(amount);
+    if (!amt || amt < 10) {
+      toast.error("Minimum top-up is KES 10");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/wallet/topup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: user.id, amount: amt }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Could not start the top-up");
+      setMpesaTopup({ topupId: data.topup_id });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Top-up failed");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const handleTopup = async (e: FormEvent) => {
     e.preventDefault();
@@ -199,45 +228,70 @@ const WalletPage = () => {
 
       {/* Top-up sheet */}
       {showTopup && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4" onClick={() => setShowTopup(false)}>
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4" onClick={() => { setShowTopup(false); setMpesaTopup(null); }}>
           <div className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-card p-5 shadow-elevated" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-lg font-extrabold">Top Up Wallet</h3>
-              <button onClick={() => setShowTopup(false)} className="rounded-full p-1 hover:bg-muted"><X className="h-5 w-5" /></button>
+              <button onClick={() => { setShowTopup(false); setMpesaTopup(null); }} className="rounded-full p-1 hover:bg-muted"><X className="h-5 w-5" /></button>
             </div>
-            <form onSubmit={handleTopup} className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                {QUICK_AMOUNTS.map((a) => (
+            {mpesaTopup ? (
+              <MpesaPayment
+                topupId={mpesaTopup.topupId}
+                email={user.email}
+                onPaid={() => {
+                  setShowTopup(false);
+                  setMpesaTopup(null);
+                  setAmount("");
+                  toast.success("Top-up successful!");
+                  loadWallet();
+                  refreshUser();
+                }}
+              />
+            ) : (
+              <form onSubmit={handleTopup} className="space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  {QUICK_AMOUNTS.map((a) => (
+                    <button
+                      type="button"
+                      key={a}
+                      onClick={() => setAmount(String(a))}
+                      className={`rounded-full border px-4 py-1.5 text-sm font-bold transition ${Number(amount) === a ? "border-accent bg-accent text-accent-foreground" : "border-border bg-background text-foreground hover:border-accent"}`}
+                    >
+                      {a.toLocaleString()}
+                    </button>
+                  ))}
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-muted-foreground">Amount (KES)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    placeholder="Enter amount"
+                    className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-accent/40"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    key={a}
-                    onClick={() => setAmount(String(a))}
-                    className={`rounded-full border px-4 py-1.5 text-sm font-bold transition ${Number(amount) === a ? "border-accent bg-accent text-accent-foreground" : "border-border bg-background text-foreground hover:border-accent"}`}
+                    onClick={startMpesaTopup}
+                    disabled={submitting}
+                    className="rounded-full border-2 border-green-600 py-3 text-sm font-bold text-green-700 hover:bg-green-50 dark:text-green-400 dark:hover:bg-green-950 disabled:opacity-50 flex items-center justify-center gap-2"
                   >
-                    {a.toLocaleString()}
+                    <Smartphone className="h-4 w-4" /> M-Pesa
                   </button>
-                ))}
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">Amount (KES)</label>
-                <input
-                  type="number"
-                  min={10}
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  placeholder="Enter amount"
-                  className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-accent/40"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full rounded-full gradient-accent py-3 text-sm font-bold text-accent-foreground shadow-accent hover:scale-[1.02] transition disabled:opacity-50 flex items-center justify-center gap-2"
-              >
-                {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
-                {submitting ? "Opening payment window..." : "Pay with card / M-Pesa"}
-              </button>
-            </form>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="rounded-full gradient-accent py-3 text-sm font-bold text-accent-foreground shadow-accent hover:scale-[1.02] transition disabled:opacity-50 flex items-center justify-center gap-2"
+                  >
+                    {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
+                    Card
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

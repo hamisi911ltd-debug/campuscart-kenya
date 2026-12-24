@@ -29,7 +29,7 @@ export async function onRequestPost(context: { env: Env; request: Request }) {
 
     let reference: string | null = null;
     let amount: number | null = null;
-    let currency: "KES" = "KES";
+    const currency = "KES" as const;
 
     if (body.order_id) {
       const order = await context.env.DB.prepare(

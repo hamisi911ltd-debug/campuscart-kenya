@@ -3,8 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { PageShell } from "@/components/PageShell";
 import { useShop } from "@/store/shop";
-import { CheckCircle2, MapPin, Loader2, Wallet, CreditCard, Download, AlertTriangle, Globe } from "lucide-react";
+import { CheckCircle2, MapPin, Loader2, Wallet, CreditCard, Download, AlertTriangle, Globe, Smartphone } from "lucide-react";
 import { OrderPayment } from "@/components/OrderPayment";
+import { MpesaPayment } from "@/components/MpesaPayment";
 import { downloadReceipt, type ReceiptData } from "@/lib/receipt";
 import { DELIVERY_AREAS, DELIVERY_COUNTIES, DELIVERY_FEE, DELIVERY_NOTICE, isValidKenyanPhone } from "@/data/deliveryAreas";
 
@@ -58,7 +59,7 @@ const CheckoutPage = () => {
   const [deliveryNote, setDeliveryNote] = useState("");
   const [done, setDone] = useState(false);
   const [paidWithWallet, setPaidWithWallet] = useState(false);
-  const [payMethod, setPayMethod] = useState<"wallet" | "paystack">("paystack");
+  const [payMethod, setPayMethod] = useState<"wallet" | "card" | "mpesa">("card");
   // Local buyers pay in KES (card or M-Pesa, Paystack picks what to show); international buyers pay in USD.
   const [currency, setCurrency] = useState<"KES" | "USD">("KES");
   const [submitting, setSubmitting] = useState(false);
@@ -125,20 +126,34 @@ const CheckoutPage = () => {
           </p>
           {!paidWithWallet && orderId && (
             <div className="mt-4">
-              <OrderPayment
-                orderId={orderId}
-                reference={paystackReference}
-                amount={orderTotalCharged}
-                currency={currency}
-                email={user?.email}
-                autoStart
-                onPaid={() => setReceipt((r) => {
-                  if (!r) return r;
-                  const paidReceipt = { ...r, paid: true };
-                  downloadReceipt(paidReceipt).catch(() => {});
-                  return paidReceipt;
-                })}
-              />
+              {payMethod === "mpesa" ? (
+                <MpesaPayment
+                  orderId={orderId}
+                  email={user?.email}
+                  defaultPhone={phone}
+                  onPaid={() => setReceipt((r) => {
+                    if (!r) return r;
+                    const paidReceipt = { ...r, paid: true };
+                    downloadReceipt(paidReceipt).catch(() => {});
+                    return paidReceipt;
+                  })}
+                />
+              ) : (
+                <OrderPayment
+                  orderId={orderId}
+                  reference={paystackReference}
+                  amount={orderTotalCharged}
+                  currency={currency}
+                  email={user?.email}
+                  autoStart
+                  onPaid={() => setReceipt((r) => {
+                    if (!r) return r;
+                    const paidReceipt = { ...r, paid: true };
+                    downloadReceipt(paidReceipt).catch(() => {});
+                    return paidReceipt;
+                  })}
+                />
+              )}
             </div>
           )}
           {receipt?.paid && (
@@ -267,7 +282,7 @@ const CheckoutPage = () => {
         address: [address.trim(), `${county} CBD`].filter(Boolean).join(", "),
         items: cart.map(({ product, qty }) => ({ title: product.title, qty, price: product.price })),
         deliveryFee: result.delivery_fee ?? deliveryFee,
-        paymentMethod: payMethod === "wallet" ? "Wallet" : "Card/Mobile Money",
+        paymentMethod: payMethod === "wallet" ? "Wallet" : payMethod === "mpesa" ? "M-Pesa" : "Card",
         paid: false,
       };
       setReceipt(receiptData);
@@ -400,7 +415,7 @@ const CheckoutPage = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setCurrency("USD"); setPayMethod("paystack"); }}
+                  onClick={() => { setCurrency("USD"); setPayMethod("card"); }}
                   className={`flex items-center justify-center gap-2 rounded-lg border p-2.5 text-sm font-bold transition ${currency === "USD" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
                 >
                   <Globe className="h-4 w-4" /> International (USD)
@@ -432,23 +447,36 @@ const CheckoutPage = () => {
                   </button>
                 )}
 
+                {currency === "KES" && (
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod("mpesa")}
+                    className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "mpesa" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
+                  >
+                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-green-100 text-green-600 dark:bg-green-950">
+                      <Smartphone className="h-4 w-4" />
+                    </div>
+                    <div className="flex-1">
+                      <div className="text-sm font-bold">M-Pesa</div>
+                      <div className="text-xs text-muted-foreground">Enter your number and approve the prompt on your phone</div>
+                    </div>
+                    <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "mpesa" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setPayMethod("paystack")}
-                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "paystack" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
+                  onClick={() => setPayMethod("card")}
+                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition ${payMethod === "card" ? "border-accent bg-accent/5 ring-1 ring-accent" : "border-border hover:border-accent/50"}`}
                 >
-                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-green-100 text-green-600 dark:bg-green-950">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-blue-100 text-blue-600 dark:bg-blue-950">
                     <CreditCard className="h-4 w-4" />
                   </div>
                   <div className="flex-1">
-                    <div className="text-sm font-bold">{currency === "USD" ? "Card" : "Card / M-Pesa"}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {currency === "USD"
-                        ? "Pay securely by card via Paystack"
-                        : "Pay by card or M-Pesa in a secure popup right after you place the order"}
-                    </div>
+                    <div className="text-sm font-bold">Card</div>
+                    <div className="text-xs text-muted-foreground">Pay securely by card in a popup right after you place the order</div>
                   </div>
-                  <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "paystack" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
+                  <span className={`h-4 w-4 rounded-full border-2 ${payMethod === "card" ? "border-accent bg-accent" : "border-muted-foreground"}`} />
                 </button>
               </div>
               {payMethod === "wallet" && !walletCovers && (
