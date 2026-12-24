@@ -100,6 +100,97 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export interface ChargeResult {
+  ok: boolean;
+  /** "success" (rare, immediate), "pay_offline" (STK push sent, poll for the result),
+   *  "send_otp" (Paystack needs an OTP - not expected for Kenyan M-Pesa, surfaced as failed), or "failed". */
+  status: "success" | "pay_offline" | "send_otp" | "failed";
+  displayText?: string;
+  reference?: string;
+  raw: JsonRecord;
+}
+
+/** Starts an M-Pesa STK push directly via Paystack's Charge API - no popup. The
+ * customer enters their phone on our own page; Paystack pushes the prompt to
+ * their phone, and the frontend polls getChargeStatus for the outcome. */
+export async function chargeMobileMoney(
+  env: PaystackEnv,
+  opts: { email: string; amountMajor: number; currency: "KES"; reference: string; phone: string }
+): Promise<ChargeResult> {
+  const response = await fetch(`${BASE_URL}/charge`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      email: opts.email,
+      amount: Math.round(opts.amountMajor * 100),
+      currency: opts.currency,
+      reference: opts.reference,
+      mobile_money: { phone: opts.phone, provider: "mpesa" },
+    }),
+  });
+
+  const text = await response.text();
+  let raw: JsonRecord = {};
+  try {
+    raw = text ? JSON.parse(text) : {};
+  } catch {
+    raw = { rawText: text };
+  }
+
+  const data = (raw.data as JsonRecord) || {};
+  const rawStatus = String(data.status || "").toLowerCase();
+  let status: ChargeResult["status"] = "failed";
+  if (rawStatus === "success") status = "success";
+  else if (rawStatus === "pay_offline" || rawStatus === "pending") status = "pay_offline";
+  else if (rawStatus === "send_otp") status = "send_otp";
+
+  return {
+    ok: response.ok && raw.status === true,
+    status,
+    displayText: pick(data, "display_text"),
+    reference: pick(data, "reference"),
+    raw,
+  };
+}
+
+/** Polls the outcome of a charge started with chargeMobileMoney. Shares
+ * verifyTransaction's response shape since Paystack's /charge/:reference
+ * endpoint returns the same transaction object. */
+export async function getChargeStatus(env: PaystackEnv, reference: string): Promise<VerifyResult> {
+  const response = await fetch(`${BASE_URL}/charge/${encodeURIComponent(reference)}`, {
+    headers: { Authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}` },
+  });
+
+  const text = await response.text();
+  let raw: JsonRecord = {};
+  try {
+    raw = text ? JSON.parse(text) : {};
+  } catch {
+    raw = { rawText: text };
+  }
+
+  const data = (raw.data as JsonRecord) || {};
+  const rawStatus = String(data.status || "").toLowerCase();
+  let status: VerifyResult["status"] = "unknown";
+  if (rawStatus === "success") status = "success";
+  else if (rawStatus === "failed" || rawStatus === "abandoned" || rawStatus === "reversed") status = "failed";
+
+  const amountMinor = Number(data.amount);
+
+  return {
+    success: response.ok && raw.status === true,
+    status,
+    reference: pick(data, "reference"),
+    amount: Number.isFinite(amountMinor) ? amountMinor / 100 : undefined,
+    currency: pick(data, "currency"),
+    receiptNumber: pick(data, "id", "reference"),
+    raw,
+  };
+}
+
 /** HMAC-SHA512 of the raw webhook body against PAYSTACK_WEBHOOK_SECRET,
  * compared to the x-paystack-signature header Paystack sends. */
 export async function verifyWebhookSignature(secret: string, rawBody: string, signature: string | null): Promise<boolean> {

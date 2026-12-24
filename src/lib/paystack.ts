@@ -1,17 +1,19 @@
-// Loads Paystack's inline popup script and opens it for one charge. The
-// server never starts the charge - the popup runs entirely in the browser,
-// and the only thing the backend trusts afterwards is Paystack's own answer
-// when asked to verify the reference (see functions/api/paystack/verify.ts).
+// Loads Paystack's inline popup script (InlineJS v2 - required for Apple Pay,
+// see https://paystack.com/docs/payments/apple-pay/) and opens it for one
+// charge. The server never starts the charge - the popup runs entirely in
+// the browser, and the only thing the backend trusts afterwards is
+// Paystack's own answer when asked to verify the reference
+// (see functions/api/paystack/verify.ts).
 
 declare global {
   interface Window {
-    PaystackPop?: {
-      setup: (options: Record<string, unknown>) => { openIframe: () => void };
+    PaystackPop?: new () => {
+      checkout: (options: Record<string, unknown>) => Promise<void>;
     };
   }
 }
 
-const SCRIPT_SRC = "https://js.paystack.co/v1/inline.js";
+const SCRIPT_SRC = "https://js.paystack.co/v2/inline.js";
 let scriptPromise: Promise<void> | null = null;
 
 function loadPaystackScript(): Promise<void> {
@@ -53,23 +55,29 @@ export async function openPaystackPopup(opts: PaystackChargeOptions): Promise<{ 
   if (!publicKey) throw new Error("Payments are not configured yet. Please contact us.");
   if (!window.PaystackPop) throw new Error("Could not load the payment window. Please try again.");
 
+  const paystack = new window.PaystackPop();
+
   return new Promise((resolve, reject) => {
     let settled = false;
-    const handler = window.PaystackPop!.setup({
+    paystack.checkout({
       key: publicKey,
       email: opts.email,
       amount: Math.round(opts.amount * 100),
       currency: opts.currency,
-      ref: opts.reference,
+      reference: opts.reference,
       metadata: opts.metadata || {},
-      callback: (response: { reference: string }) => {
+      onSuccess: (transaction: { reference: string }) => {
         settled = true;
-        resolve({ reference: response.reference });
+        resolve({ reference: transaction.reference });
       },
-      onClose: () => {
+      onCancel: () => {
         if (!settled) reject(new PaystackCancelled());
       },
+      onError: (error: { message?: string }) => {
+        if (!settled) reject(new Error(error?.message || "Payment failed"));
+      },
+    }).catch((err: unknown) => {
+      if (!settled) reject(err instanceof Error ? err : new Error("Could not open the payment window"));
     });
-    handler.openIframe();
   });
 }
